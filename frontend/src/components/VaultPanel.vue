@@ -331,7 +331,9 @@ const challengeBond = computed(() => chain.value ? disputeBond(chain.value) : 0n
 const signedRows = computed(() => {
   const source = totals.value?.rejected ? totals.value.recount : totals.value?.totals
   if (!source || !chain.value) return []
-  return source.map((count, score) => ({ score, count })).filter(row => row.score <= chain.value.gameCount && row.count > 0n)
+  // Only the scores with a prize tier. The lower scores never pay.
+  const paying = new Set(chain.value.tiers.map(tier => tier.correct))
+  return source.map((count, score) => ({ score, count })).filter(row => paying.has(row.score) && row.count > 0n)
     .map(row => ({ ...row, count: row.count.toString() }))
 })
 const windowOver = computed(() => {

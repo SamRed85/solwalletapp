@@ -111,10 +111,12 @@
           <p v-if="!allRows.length" class="balance-note">The totals appear once every match has a score.</p>
           <template v-else>
             <p class="balance-note">{{ rowsCaption }}</p>
-            <div v-for="row in allRows" :key="row.correct" class="result-row">
-              <span>{{ row.correct }} correct</span>
-              <span class="result-rows">{{ Number(row.rows).toLocaleString() }}</span>
-              <span class="result-pay">{{ row.each ? formatSol(row.each) : 'rolls over' }}</span>
+            <div class="result-table">
+              <div v-for="row in allRows" :key="row.correct" class="result-row">
+                <span>{{ row.correct }} correct</span>
+                <span class="result-rows">{{ Number(row.rows).toLocaleString() }}</span>
+                <span class="result-pay">{{ row.each ? formatSol(row.each) : 'rolls over' }}</span>
+              </div>
             </div>
           </template>
         </div>
@@ -758,9 +760,11 @@ onBeforeUnmount(() => clearInterval(projectionTimer))
 .picks-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .section-title { font-size: var(--fs-heading); line-height: var(--lh-heading); font-weight: 600; margin: 0 0 8px; }
 .rows-block { margin-top: 16px; }
-.result-row { display: flex; align-items: center; gap: 12px; height: 40px; font-size: var(--fs-small); }
-.result-rows { margin-left: auto; color: rgba(var(--v-theme-on-surface), 0.62); }
-.result-pay { font-weight: 700; min-width: 72px; text-align: right; }
+/* One grid for every row, so the widest payout sets the column and the counts stay in line. */
+.result-table { display: grid; grid-template-columns: 1fr auto auto; grid-auto-rows: 40px; align-items: center; column-gap: 12px; font-size: var(--fs-small); }
+.result-row { display: contents; }
+.result-rows { text-align: right; color: rgba(var(--v-theme-on-surface), 0.62); }
+.result-pay { font-weight: 700; min-width: 72px; text-align: right; white-space: nowrap; }
 .coupons-link { margin-top: 16px; }
 .combos { margin-top: 16px; }
 .pay-dock { margin-top: 16px; }

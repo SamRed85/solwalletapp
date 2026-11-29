@@ -22,3 +22,5 @@ programs/**/keys/
 *.swp
 .DS_Store
 Thumbs.db
+sol-backend
+sol.archive
