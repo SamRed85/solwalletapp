@@ -6,7 +6,15 @@ export const formatDate = value => value ? new Date(value).toLocaleString() : '�
 
 export const lamportsToSol = lamports => Number(lamports) / 1e9
 
-const solText = sol => `${Number(sol.toFixed(9))} SOL`
+// SOL on screen has at most 4 decimals. The amount is cut, not rounded up, so a balance never
+// reads higher than it is. An amount too small to show says so instead of reading as zero.
+export const solText = lamports => {
+  const value = Number(lamports)
+  if (!Number.isFinite(value)) return '—'
+  const cut = Math.trunc(value / 1e6) / 1e3
+  if (cut === 0 && value !== 0) return `${value < 0 ? '-' : ''}<0.0001 SOL`
+  return `${cut} SOL`
+}
 
 const fiatText = (amount, currency) => {
   const abs = Math.abs(amount)
@@ -25,7 +33,7 @@ export const formatSol = lamports => {
   if (!Number.isFinite(sol)) return '—'
   const code = display.currency
   const perSol = code === 'USD' ? display.rates?.usd : code === 'SEK' ? display.rates?.sek : null
-  if (!perSol) return solText(sol)
+  if (!perSol) return solText(lamports)
   return fiatText(sol * perSol, code)
 }
 

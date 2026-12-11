@@ -240,13 +240,14 @@ watch(() => auth.wallet, () => {
 .balance.is-compact { font-size: var(--fs-heading); line-height: var(--lh-heading); }
 .balance-note { margin: 2px 0 0; font-size: var(--fs-small); }
 .play { min-width: 128px; flex: none; border-radius: 14px; }
-.win-row { display: flex; gap: 10px; margin-top: 12px; }
-.win-card { flex: 1; min-width: 0; border-radius: 14px; background: rgb(var(--v-theme-surface)); padding: 12px; }
+.win-row { display: flex; gap: 8px; margin-top: 8px; }
+.win-card { flex: 1; min-width: 0; border-radius: 12px; background: rgb(var(--v-theme-surface)); padding: 10px; }
 .win-name { font-size: var(--fs-small); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.win-amount { margin-top: 10px; font-size: var(--fs-heading); font-weight: 700; color: rgb(var(--v-theme-success)); }
+/* A large win stays on one line and is cut with an ellipsis, so every card keeps the same height. */
+.win-amount { margin-top: 6px; font-size: var(--fs-body); line-height: var(--lh-body); font-weight: 700; color: rgb(var(--v-theme-success)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .win-sub { margin-top: 2px; font-size: 11px; color: rgba(var(--v-theme-on-surface), 0.45); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .avatar { display: inline-flex; align-items: center; justify-content: center; border-radius: 999px; background: rgb(var(--v-theme-primary)); color: #fff; font-weight: 800; flex: none; }
-.avatar.sm { width: 24px; height: 24px; font-size: 10px; }
+.avatar.sm { width: 20px; height: 20px; font-size: 9px; }
 .tabs { display: flex; margin: 16px -16px 0; }
 .tab { flex: 1; height: 44px; background: none; border: 0; border-bottom: 2px solid transparent; color: rgba(var(--v-theme-on-surface), 0.45); font: inherit; font-size: var(--fs-body); font-weight: 600; cursor: pointer; }
 .tab.on { color: rgb(var(--v-theme-on-surface)); border-bottom-color: rgb(var(--v-theme-primary)); }

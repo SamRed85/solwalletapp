@@ -68,7 +68,7 @@ export const eventApi = {
   totals: id => data(api.get(`/api/events/${id}/totals`)),
   lockTotals: (id, transaction) => data(api.post(`/api/events/${id}/totals/lock`, { transaction }, { timeout: 60000 })),
   refreshScores: id => data(api.post(`/api/events/${id}/projection/refresh`, null, { timeout: 45000 })),
-  refreshOdds: id => data(api.post(`/api/events/${id}/odds/refresh`, null, { timeout: 90000 })),
+  refreshOdds: id => data(api.post(`/api/events/${id}/odds/refresh`, null, { timeout: 145000 })),
   searchFixtures: (team, date, away, timezone) => data(api.get('/api/football/fixtures', { params: { team, date, away, timezone } })),
   fixturesOnDate: (date, timezone) => data(api.get('/api/football/fixtures/day', { params: { date, timezone } }))
 }

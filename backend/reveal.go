@@ -254,6 +254,9 @@ func (a *App) revealLoop() {
 	}
 }
 
+// revealsPerPass is how many reveals one pass sends, one after the other, inside its two minutes.
+const revealsPerPass = 16
+
 func (a *App) publishDue() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -264,7 +267,7 @@ func (a *App) publishDue() {
 			{"nextTry": bson.M{"$lte": time.Now()}},
 			{"nextTry": bson.M{"$exists": false}},
 		},
-	}, options.Find().SetLimit(8))
+	}, options.Find().SetSort(bson.D{{Key: "nextTry", Value: 1}}).SetLimit(revealsPerPass))
 	if err != nil {
 		log.Printf("automatic reveal: %v", err)
 		return
@@ -375,6 +378,9 @@ func (a *App) publishOne(ctx context.Context, item scheduledReveal) {
 
 func (a *App) finishReveal(ctx context.Context, coupon, status, message string, drop bool) {
 	update := bson.M{"$set": bson.M{"status": status, "lastError": trimErr(message), "updatedAt": time.Now()}}
+	if status != "revealed" {
+		log.Printf("automatic reveal %s: %s: %s", coupon, status, trimErr(message))
+	}
 	if drop {
 		update["$unset"] = bson.M{"ciphertext": ""}
 	}
@@ -383,13 +389,19 @@ func (a *App) finishReveal(ctx context.Context, coupon, status, message string, 
 	}
 }
 
+// revealRetryCap is the longest wait between two tries of one reveal.
+const revealRetryCap = 2 * time.Minute
+
+// retryReveal tries again later. A reveal that fails is kept until its window closes: a proof
+// built while the archive was behind succeeds once the archive has caught up, so giving up
+// after a fixed number of tries would leave a paid coupon unrevealed.
 func (a *App) retryReveal(ctx context.Context, item scheduledReveal, message string) {
 	attempts := item.Attempts + 1
-	if attempts >= 12 {
-		a.finishReveal(ctx, item.Coupon, "rejected", trimErr(message), true)
-		return
+	wait := min(time.Duration(attempts)*20*time.Second, revealRetryCap)
+	// Log the first failure and then every tenth, so a stuck reveal is visible without filling the log.
+	if attempts == 1 || attempts%10 == 0 {
+		log.Printf("automatic reveal %s: try %d failed: %s", item.Coupon, attempts, trimErr(message))
 	}
-	wait := time.Duration(attempts) * time.Minute
 	_, err := a.reveals.UpdateOne(ctx, bson.M{"coupon": item.Coupon}, bson.M{"$set": bson.M{
 		"attempts": attempts, "lastError": trimErr(message), "nextTry": time.Now().Add(wait), "updatedAt": time.Now(),
 	}})

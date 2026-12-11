@@ -148,7 +148,9 @@ func (a *App) attachOdds(ctx context.Context, e *Event) {
 	if len(ids) == 0 {
 		return
 	}
-	cur, err := a.odds.Find(ctx, bson.M{"_id": bson.M{"$in": ids}, "bookmakerId": a.cfg.OddsBookmakerID})
+	// Any bookmaker is shown: the preferred one is stored when it has a line, and a
+	// fallback bookmaker otherwise. The stored name says which one it is.
+	cur, err := a.odds.Find(ctx, bson.M{"_id": bson.M{"$in": ids}})
 	if err != nil {
 		return
 	}
@@ -255,21 +257,36 @@ func (a *App) handleRefreshOdds(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "no match is linked to a fixture")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	// The server write timeout and the proxy both stop at 150 seconds.
+	ctx, cancel := context.WithTimeout(r.Context(), 135*time.Second)
 	defer cancel()
+	fresh := a.freshOdds(ctx, e.Games, time.Now().Add(-oddsFreshFor))
 	saved := 0
 	var missing []string
-	for _, game := range e.Games {
+	for i, game := range e.Games {
 		if game.FixtureID <= 0 {
+			continue
+		}
+		if fresh[game.FixtureID] {
+			saved++
 			continue
 		}
 		label := strings.TrimSpace(game.HomeTeam + " vs " + game.AwayTeam)
 		row, err := a.feed.matchWinner(ctx, game.FixtureID, a.cfg.OddsBookmakerID)
+		if errors.Is(err, errFeedMinuteLimit) {
+			// get waits out the minute before the repeat.
+			row, err = a.feed.matchWinner(ctx, game.FixtureID, a.cfg.OddsBookmakerID)
+		}
 		if err != nil {
-			missing = append(missing, label)
-			if strings.Contains(err.Error(), "quota") {
+			if ctx.Err() != nil || strings.Contains(err.Error(), "quota") {
+				for _, rest := range e.Games[i:] {
+					if rest.FixtureID > 0 {
+						missing = append(missing, strings.TrimSpace(rest.HomeTeam+" vs "+rest.AwayTeam))
+					}
+				}
 				break
 			}
+			missing = append(missing, label)
 			continue
 		}
 		row.ID = game.FixtureID
@@ -284,9 +301,38 @@ func (a *App) handleRefreshOdds(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shown := []Event{*e}
-	a.countCoupons(ctx, shown)
-	a.decorateEvent(ctx, &shown[0], time.Now())
+	// The feed may have used up ctx; the reply still needs the database.
+	reply, done := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer done()
+	a.countCoupons(reply, shown)
+	a.decorateEvent(reply, &shown[0], time.Now())
 	writeJSON(w, http.StatusOK, map[string]any{"event": shown[0], "missing": missing})
+}
+
+// oddsFreshFor is how long a saved line is kept before a refresh fetches it
+// again. A second refresh after a partial one then only fetches what is missing.
+const oddsFreshFor = 15 * time.Minute
+
+func (a *App) freshOdds(ctx context.Context, games []Game, since time.Time) map[int]bool {
+	ids := make([]int, 0, len(games))
+	for _, game := range games {
+		if game.FixtureID > 0 {
+			ids = append(ids, game.FixtureID)
+		}
+	}
+	fresh := map[int]bool{}
+	cur, err := a.odds.Find(ctx, bson.M{"_id": bson.M{"$in": ids}, "updatedAt": bson.M{"$gte": since}})
+	if err != nil {
+		return fresh
+	}
+	defer cur.Close(ctx)
+	for cur.Next(ctx) {
+		var row storedOdds
+		if cur.Decode(&row) == nil {
+			fresh[row.ID] = true
+		}
+	}
+	return fresh
 }
 
 func (a *App) storeOdds(ctx context.Context, row storedOdds) error {
@@ -305,13 +351,20 @@ func (a *App) storeOdds(ctx context.Context, row storedOdds) error {
 }
 
 func (f *footballFeed) matchWinner(ctx context.Context, fixtureID, bookmakerID int) (storedOdds, error) {
-	path := fmt.Sprintf("/odds?fixture=%d&bookmaker=%d&bet=1", fixtureID, bookmakerID)
+	// No bookmaker filter: one call returns every bookmaker, so a game the preferred
+	// bookmaker does not price still gets a line from another one.
+	path := fmt.Sprintf("/odds?fixture=%d&bet=1", fixtureID)
 	body, _, err := f.get(ctx, path)
 	if err != nil {
 		return storedOdds{}, err
 	}
 	return parseMatchWinner(body, bookmakerID)
 }
+
+// fallbackBookmakers are tried in this order after the preferred one: Bet365,
+// Pinnacle, Bwin, William Hill, 1xBet, 10Bet, Marathonbet, Betfair. Any other
+// bookmaker with a full line comes after them.
+var fallbackBookmakers = []int{8, 4, 6, 7, 11, 1, 2, 3}
 
 func parseMatchWinner(body []byte, bookmakerID int) (storedOdds, error) {
 	var rows []struct {
@@ -328,21 +381,28 @@ func parseMatchWinner(body []byte, bookmakerID int) (storedOdds, error) {
 	if err := json.Unmarshal(body, &rows); err != nil {
 		return storedOdds{}, err
 	}
+	lines := map[int]storedOdds{}
+	var order []int
 	for _, row := range rows {
 		for _, book := range row.Bookmakers {
-			if bookmakerID > 0 && book.ID != bookmakerID {
+			if _, seen := lines[book.ID]; seen {
 				continue
 			}
 			for _, bet := range book.Bets {
 				if bet.ID != 1 && !strings.EqualFold(bet.Name, "Match Winner") {
 					continue
 				}
-				parsed, err := winnerOdds(book.ID, book.Name, bet.Values)
-				if err != nil {
-					return storedOdds{}, err
+				if parsed, err := winnerOdds(book.ID, book.Name, bet.Values); err == nil {
+					lines[book.ID] = parsed
+					order = append(order, book.ID)
 				}
-				return parsed, nil
+				break
 			}
+		}
+	}
+	for _, id := range append([]int{bookmakerID}, append(fallbackBookmakers, order...)...) {
+		if line, ok := lines[id]; ok {
+			return line, nil
 		}
 	}
 	return storedOdds{}, errors.New("no Match Winner odds")

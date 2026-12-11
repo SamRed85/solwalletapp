@@ -66,6 +66,9 @@ test('a started match shows the minute, and added time keeps the plus', () => {
   assert.equal(matchClock({ status: '2H', elapsed: 90, extra: 2 }), "90+'")
   assert.equal(matchClock({ status: 'FT', elapsed: 90 }), 'FT')
   assert.equal(matchClock({ status: 'HT', elapsed: 45 }), 'HT')
+  // Extra time is in its 105th minute. The clock still reads FT: the result was set at 90.
+  assert.equal(matchClock({ status: 'ET', elapsed: 105, final: true }), 'FT')
+  assert.equal(matchClock({ status: 'PEN', elapsed: 120 }), 'FT')
 })
 
 test('a match that has not started stands as X beside the live score', () => {

@@ -143,21 +143,21 @@ func appendProof(data []byte, proof [][]byte) []byte {
 	return data
 }
 
-// eventCanopy reads how many proof hashes a slip of this event sends. Zero is an event from
-// before the canopy.
-func (a *App) eventCanopy(ctx context.Context, address string) (int, error) {
+// eventCanopy reads how many proof hashes a slip of this event sends, and how many coupons
+// the event has. Zero hashes is an event from before the canopy.
+func (a *App) eventCanopy(ctx context.Context, address string) (levels int, coupons uint32, err error) {
 	if a.fetchAccount == nil {
-		return 0, errors.New("no Solana connection")
+		return 0, 0, errors.New("no Solana connection")
 	}
 	account, err := a.fetchAccount(ctx, address)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	chain, err := decodeChainEvent(account, a.cfg.ProgramID)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return chain.Canopy, nil
+	return chain.Canopy, chain.CouponCount, nil
 }
 
 func (a *App) armSlipReveal(w http.ResponseWriter, r *http.Request, wallet, coupon, ciphertext string) {
@@ -233,7 +233,7 @@ func (a *App) publishSlip(ctx context.Context, item scheduledReveal) {
 		a.finishReveal(ctx, item.Coupon, "expired", "the reveal window closed", true)
 		return
 	}
-	levels, err := a.eventCanopy(ctx, item.Event)
+	levels, placed, err := a.eventCanopy(ctx, item.Event)
 	if err != nil {
 		a.retryReveal(ctx, item, "the vault event could not be read")
 		return
@@ -242,6 +242,12 @@ func (a *App) publishSlip(ctx context.Context, item scheduledReveal) {
 	if levels > 0 {
 		from, to := canopyChunk(item.Index, levels)
 		view, err = a.slipArchiveRange(ctx, item.Event, from, to)
+		// The proof is built from every coupon in this group of 1,024. With one missing it
+		// folds to a node the program does not have, so wait for the archive instead of sending it.
+		if err == nil && uint32(len(view.Entries)) < min(placed, to)-from {
+			a.retryReveal(ctx, item, "the archive is still reading this event's coupons")
+			return
+		}
 	} else {
 		view, err = a.slipArchive(ctx, item.Event)
 	}

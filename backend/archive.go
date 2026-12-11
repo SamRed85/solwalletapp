@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -41,6 +42,7 @@ type archiveCursor struct {
 type chainSignature struct {
 	Signature string `json:"signature"`
 	Err       any    `json:"err"`
+	BlockTime *int64 `json:"blockTime"`
 }
 
 // parseSlipLog reads one program log line. The event is in the line so the archive
@@ -290,12 +292,25 @@ func (a *App) handleIngestSlip(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "stored"})
 }
 
+// The archive follows the program's finalized transactions. One pass lists every signature
+// since the last one it read, then reads them oldest first for archivePassBudget. The tip
+// moves only past what was read, so a busy minute is caught up on the next pass, not skipped.
+const (
+	archiveEvery      = 20 * time.Second
+	archivePassBudget = 40 * time.Second
+	archivePage       = 1000
+	archiveListPages  = 50
+	archiveWorkers    = 4
+	// A listed transaction the node cannot return yet is tried again while it is this new.
+	archiveRetryAge = 10 * time.Minute
+)
+
 func (a *App) archiveLoop() {
 	if a.slips == nil || a.rpc == nil || a.cfg.ProgramID == "" {
 		return
 	}
 	a.archiveOnce()
-	ticker := time.NewTicker(time.Minute)
+	ticker := time.NewTicker(archiveEvery)
 	defer ticker.Stop()
 	for range ticker.C {
 		a.archiveOnce()
@@ -303,8 +318,9 @@ func (a *App) archiveLoop() {
 }
 
 func (a *App) archiveOnce() {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), archivePassBudget+20*time.Second)
 	defer cancel()
+	stop := time.Now().Add(archivePassBudget)
 	cursor, err := a.loadArchiveCursor(ctx)
 	if err != nil {
 		log.Printf("slip archive cursor: %v", err)
@@ -315,55 +331,93 @@ func (a *App) archiveOnce() {
 		log.Printf("slip archive signatures: %v", err)
 		return
 	}
+	// Oldest first. fresh is newest first, so walk it from the end.
+	ordered := make([]chainSignature, 0, len(fresh))
 	for i := len(fresh) - 1; i >= 0; i-- {
-		if fresh[i].Err != nil {
-			continue
-		}
-		logs, err := a.rpc.transactionLogs(ctx, fresh[i].Signature, "finalized")
-		if err != nil {
-			log.Printf("slip archive transaction: %v", err)
-			return
-		}
-		if _, err = a.ingestSlipLogs(ctx, fresh[i].Signature, logs); err != nil {
-			log.Printf("slip archive save: %v", err)
-			return
-		}
+		ordered = append(ordered, fresh[i])
 	}
-	if len(fresh) > 0 {
-		cursor.Tip = fresh[0].Signature
+	// The very first pass lists the newest page. Everything older than it is the backfill.
+	if cursor.Tip == "" && cursor.BackfillBefore == "" && oldest != "" {
+		cursor.BackfillBefore = oldest
 	}
-	if !cursor.BackfillDone && oldest != "" {
+	read, caughtUp := a.archiveRead(ctx, ordered, stop)
+	if read > 0 {
+		cursor.Tip = ordered[read-1].Signature
+	}
+	if len(ordered)-read > 0 {
+		log.Printf("slip archive: read %d transactions, %d still waiting", read, len(ordered)-read)
+	}
+	if caughtUp && !cursor.BackfillDone && oldest != "" {
 		if cursor.BackfillBefore == "" {
 			cursor.BackfillBefore = oldest
 		}
-		older, err := a.rpc.signaturesForAddress(ctx, a.cfg.ProgramID, cursor.BackfillBefore)
+		older, err := a.rpc.signaturesForAddress(ctx, a.cfg.ProgramID, cursor.BackfillBefore, archivePage)
 		if err != nil {
 			log.Printf("slip archive backfill: %v", err)
-			return
-		}
-		for i := len(older) - 1; i >= 0; i-- {
-			if older[i].Err != nil {
-				continue
-			}
-			logs, err := a.rpc.transactionLogs(ctx, older[i].Signature, "finalized")
-			if err != nil {
-				log.Printf("slip archive transaction: %v", err)
-				return
-			}
-			if _, err = a.ingestSlipLogs(ctx, older[i].Signature, logs); err != nil {
-				log.Printf("slip archive save: %v", err)
-				return
-			}
-		}
-		if len(older) < 25 {
-			cursor.BackfillDone = true
 		} else {
-			cursor.BackfillBefore = older[len(older)-1].Signature
+			// The backfill walks back in time, so this list stays newest first.
+			done, all := a.archiveRead(ctx, older, stop)
+			if done > 0 {
+				cursor.BackfillBefore = older[done-1].Signature
+			}
+			if all && len(older) < archivePage {
+				cursor.BackfillDone = true
+			}
 		}
 	}
 	if err := a.saveArchiveCursor(ctx, cursor); err != nil {
 		log.Printf("slip archive cursor: %v", err)
 	}
+}
+
+// archiveRead stores the slip lines of each transaction, in the order given, until the time
+// is up or one cannot be read. It returns how many from the start were read, and whether
+// that was all of them. A few are read at once; the count only moves past a finished group.
+func (a *App) archiveRead(ctx context.Context, list []chainSignature, stop time.Time) (read int, all bool) {
+	for read < len(list) {
+		if time.Now().After(stop) || ctx.Err() != nil {
+			return read, false
+		}
+		group := list[read:min(read+archiveWorkers, len(list))]
+		errs := make([]error, len(group))
+		var wait sync.WaitGroup
+		for i, sig := range group {
+			if sig.Err != nil {
+				continue
+			}
+			wait.Add(1)
+			go func(i int, sig chainSignature) {
+				defer wait.Done()
+				errs[i] = a.archiveOne(ctx, sig)
+			}(i, sig)
+		}
+		wait.Wait()
+		for i, err := range errs {
+			if err != nil {
+				log.Printf("slip archive transaction: %v", err)
+				return read + i, false
+			}
+		}
+		read += len(group)
+	}
+	return read, true
+}
+
+func (a *App) archiveOne(ctx context.Context, sig chainSignature) error {
+	logs, err := a.rpc.transactionLogs(ctx, sig.Signature, "finalized")
+	if errors.Is(err, errTransactionMissing) {
+		if sig.BlockTime != nil && time.Since(time.Unix(*sig.BlockTime, 0)) < archiveRetryAge {
+			return err
+		}
+		// The node no longer keeps this transaction. Waiting would stop the archive for good.
+		log.Printf("slip archive: %s is listed but cannot be read; skipped", sig.Signature)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = a.ingestSlipLogs(ctx, sig.Signature, logs)
+	return err
 }
 
 func (a *App) loadArchiveCursor(ctx context.Context) (archiveCursor, error) {
@@ -381,16 +435,18 @@ func (a *App) saveArchiveCursor(ctx context.Context, cursor archiveCursor) error
 	return err
 }
 
-// signaturesSince returns signatures newer than tip, newest first, and the oldest signature on the first page.
+// signaturesSince returns every signature newer than tip, newest first, and the oldest
+// signature on the first page. It pages back until it meets the tip, so nothing between two
+// passes is left out. With no tip it returns the first page only, and the backfill takes the rest.
 func (a *App) signaturesSince(ctx context.Context, tip string) (fresh []chainSignature, oldest string, err error) {
 	before := ""
-	for pages := 0; pages < 5; pages++ {
-		page, err := a.rpc.signaturesForAddress(ctx, a.cfg.ProgramID, before)
+	for pages := 0; pages < archiveListPages; pages++ {
+		page, err := a.rpc.signaturesForAddress(ctx, a.cfg.ProgramID, before, archivePage)
 		if err != nil {
 			return nil, "", err
 		}
 		if len(page) == 0 {
-			break
+			return fresh, oldest, nil
 		}
 		if oldest == "" {
 			oldest = page[len(page)-1].Signature
@@ -401,16 +457,17 @@ func (a *App) signaturesSince(ctx context.Context, tip string) (fresh []chainSig
 			}
 			fresh = append(fresh, sig)
 		}
-		if tip == "" {
-			break
+		if tip == "" || len(page) < archivePage {
+			return fresh, oldest, nil
 		}
 		before = page[len(page)-1].Signature
 	}
+	log.Printf("slip archive: more than %d transactions since the last pass; the oldest are not read", archiveListPages*archivePage)
 	return fresh, oldest, nil
 }
 
-func (s *solanaRPC) signaturesForAddress(ctx context.Context, address, before string) ([]chainSignature, error) {
-	opts := map[string]any{"limit": 25, "commitment": "finalized"}
+func (s *solanaRPC) signaturesForAddress(ctx context.Context, address, before string, limit int) ([]chainSignature, error) {
+	opts := map[string]any{"limit": limit, "commitment": "finalized"}
 	if before != "" {
 		opts["before"] = before
 	}
@@ -418,6 +475,9 @@ func (s *solanaRPC) signaturesForAddress(ctx context.Context, address, before st
 	err := s.call(ctx, "getSignaturesForAddress", []any{address, opts}, &sigs)
 	return sigs, err
 }
+
+// errTransactionMissing means the node has no such transaction, or not yet at this commitment.
+var errTransactionMissing = errors.New("the transaction could not be read yet")
 
 func (s *solanaRPC) transactionLogs(ctx context.Context, signature, commitment string) ([]string, error) {
 	if commitment == "" {
@@ -434,8 +494,14 @@ func (s *solanaRPC) transactionLogs(ctx context.Context, signature, commitment s
 		"commitment":                     commitment,
 		"maxSupportedTransactionVersion": 0,
 	}}, &tx)
-	if err != nil || tx == nil || tx.Meta == nil || tx.Meta.Err != nil {
+	if err != nil {
 		return nil, err
+	}
+	if tx == nil || tx.Meta == nil {
+		return nil, errTransactionMissing
+	}
+	if tx.Meta.Err != nil {
+		return nil, nil
 	}
 	return tx.Meta.LogMessages, nil
 }

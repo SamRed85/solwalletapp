@@ -7,22 +7,36 @@ import (
 	"testing"
 )
 
-func TestTotalsWaitForTheWalletSigner(t *testing.T) {
-	admin := "wallet-admin"
+func TestTotalsSignPlanSignsInAnyOrder(t *testing.T) {
+	admin := "wallet"
 	cosigner := "council"
-	deployer := "deployer"
 	held := map[string]ed25519.PrivateKey{cosigner: {}}
-	waiting, pending := totalsSignPlan([]string{admin, cosigner, deployer}, held, map[string]bool{})
-	if waiting != admin || pending != nil {
-		t.Fatalf("the wallet signer was skipped: wait %q pending %v", waiting, pending)
+	// The server holds one of two keys and nobody has signed. It signs first and does not lock.
+	pending, locks := totalsSignPlan([]string{admin, cosigner}, held, map[string]bool{}, 2)
+	if len(pending) != 1 || pending[0] != cosigner || locks {
+		t.Fatalf("the server did not sign first without locking: pending %v locks %v", pending, locks)
 	}
-	waiting, pending = totalsSignPlan([]string{admin, cosigner}, held, map[string]bool{admin: true})
-	if waiting != "" || len(pending) != 1 || pending[0] != cosigner {
-		t.Fatalf("the server signer did not lock last: wait %q pending %v", waiting, pending)
+	// The wallet signed first. The server's signature reaches the threshold and locks.
+	pending, locks = totalsSignPlan([]string{admin, cosigner}, held, map[string]bool{admin: true}, 2)
+	if len(pending) != 1 || pending[0] != cosigner || !locks {
+		t.Fatalf("the server did not lock after the wallet: pending %v locks %v", pending, locks)
 	}
-	waiting, pending = totalsSignPlan([]string{admin, cosigner}, map[string]ed25519.PrivateKey{admin: {}, cosigner: {}}, map[string]bool{})
-	if waiting != "" || len(pending) != 2 || pending[0] != admin || pending[1] != cosigner {
-		t.Fatalf("two server keys should both sign, cosigner last: wait %q pending %v", waiting, pending)
+	// The server already signed and the wallet has not. Nothing is sent again.
+	pending, locks = totalsSignPlan([]string{admin, cosigner}, held, map[string]bool{cosigner: true}, 2)
+	if len(pending) != 0 || locks {
+		t.Fatalf("the server signed twice: pending %v locks %v", pending, locks)
+	}
+	// Both keys are on the server. Both sign, and the second locks.
+	both := map[string]ed25519.PrivateKey{admin: {}, cosigner: {}}
+	pending, locks = totalsSignPlan([]string{admin, cosigner}, both, map[string]bool{}, 2)
+	if len(pending) != 2 || pending[0] != admin || pending[1] != cosigner || !locks {
+		t.Fatalf("two server keys should both sign, the last locking: pending %v locks %v", pending, locks)
+	}
+	// Three signers, two needed, all on the server. A third signature would hit a locked list.
+	three := map[string]ed25519.PrivateKey{admin: {}, cosigner: {}, "third": {}}
+	pending, locks = totalsSignPlan([]string{admin, cosigner, "third"}, three, map[string]bool{}, 2)
+	if len(pending) != 2 || !locks {
+		t.Fatalf("the plan signed past the threshold: pending %v locks %v", pending, locks)
 	}
 }
 

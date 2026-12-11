@@ -4,10 +4,13 @@ import { keptCounts } from '../utils/reduce.js'
 // A winning row paid less than this rolls its whole tier into the next event.
 export const MIN_ROW_PAYOUT_LAMPORTS = 10_000_000n
 
-// FT and half time use the status. Added time is shown as 90+'. Otherwise the minute.
+// Only the full-time score counts, so a match in extra time or penalties reads FT, like one
+// that ended after 90 minutes. Half time uses the status. Added time is shown as 90+'.
+// Otherwise the minute.
 export function matchClock (game) {
   if (!game) return ''
-  if (game.status === 'HT' || game.status === 'FT' || game.status === 'AET' || game.status === 'PEN') return game.status
+  if (game.final || ['FT', 'ET', 'BT', 'P', 'AET', 'PEN'].includes(game.status)) return 'FT'
+  if (game.status === 'HT') return 'HT'
   if (game.elapsed != null && game.extra > 0) return `${game.elapsed}+'`
   if (game.elapsed != null) return `${game.elapsed}'`
   return game.status || ''

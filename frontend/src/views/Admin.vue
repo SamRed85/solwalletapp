@@ -113,7 +113,7 @@
             <p class="text-caption text-medium-emphasis mt-2 mb-4">
               An unclaimed jackpot rolls over to the next {{ eventTypeOf(newEvent).short }} event.
               <template v-if="newEvent.league"> A league event is the exception: its jackpot returns to the league vault.</template>
-              <template v-if="parkSource"> Creating this event parks the settled rollover into it in the same transaction.</template>
+              <template v-if="parkSource"> Creating this event moves the settled rollover into it in the same transaction.</template>
             </p>
             <v-text-field v-model="newEvent.title" label="Title" :rules="[required, v => v.length <= 120 || 'Max 120 characters']" />
             <v-textarea v-model="newEvent.description" label="Description" rows="3" :rules="[v => v.length <= 1000 || 'Max 1000 characters']" />
@@ -412,7 +412,7 @@ import MatchScore from '@/components/MatchScore.vue'
 import VaultPanel from '@/components/VaultPanel.vue'
 import { eventApi, recoveryApi } from '@/services/api'
 import {
-  MAX_OPEN_VAULT_EVENTS, RESULT_COSIGNER, createEventIx, eventPda, fetchSchedule, parkRolloverIx, sendProgramTransaction, signersPda, vaultSchedule
+  MAX_OPEN_VAULT_EVENTS, RESULT_COSIGNER, computeBudgetIx, createEventIx, eventPda, fetchSchedule, fetchWaitingRollovers, forwardRolloverIx, sendProgramTransaction, signersPda, vaultSchedule
 } from '@/services/program'
 import { EVENT_TYPE_LIST, EVENT_TYPES, eventTypeOf, kindOf } from '@/services/eventTypes'
 import { getAccount, sendPayment, waitForConfirmation } from '@/services/solana'
@@ -532,6 +532,17 @@ async function loadEvents () {
 // save can be retried without creating a second vault.
 const pendingVaultKey = (eventId, wallet) => `sol.pendingVault.${eventId}.${wallet}`
 
+// One transaction has room for the new event and this many rollovers.
+const MAX_ROLLOVER_SOURCES = 5
+
+// The settled events whose rollover moves into a new event of this type: the one the admin
+// started from, then any other event of the same type that is still holding one.
+async function rolloverSources (rpcUrl, from, kind) {
+  const waiting = await fetchWaitingRollovers(rpcUrl, auth.wallet, kind)
+  // A rollover that has already moved, or one from another event type, is simply not in the list.
+  return [...waiting.filter(event => event.address === from), ...waiting.filter(event => event.address !== from)].slice(0, MAX_ROLLOVER_SOURCES)
+}
+
 async function publishVault (item) {
   publishing.value = item.id
   let parkedThisVault = false
@@ -547,10 +558,16 @@ async function publishVault (item) {
         throw new Error(`This wallet already has ${open} unresolved vault events, the program limit. Resolve or cancel one first.`)
       }
       const parkFrom = localStorage.getItem(parkKey(item.id)) || ''
-      parkedThisVault = Boolean(parkFrom)
       const typeName = eventTypeOf(item).short
-      const ask = parkFrom
-        ? `Park the rollover and open the next ${typeName} vault, with ${shortAddress(cosigner)} as the second result signer?`
+      // The rollover goes straight from each settled event into the new one. Nothing is parked,
+      // so it does not matter what the parking account already holds, and every settled event
+      // of this type that still has a rollover is emptied in the same transaction.
+      const sources = parkFrom ? await rolloverSources(rpcUrl, parkFrom, kindOf(item)) : []
+      const moved = sources.reduce((sum, source) => sum + source.rolloverOut, 0n)
+      parkedThisVault = sources.length > 0
+      const what = sources.length === 1 ? 'the rollover' : `${sources.length} rollovers`
+      const ask = sources.length
+        ? `Open the next ${typeName} vault and move ${what} (${formatSol(Number(moved))}) into it, with ${shortAddress(cosigner)} as the second result signer?`
         : `Create the vault with ${shortAddress(cosigner)} as the second result signer? Entries then pay only the program.`
       if (!confirm(ask)) return
       nonce = Date.now()
@@ -570,9 +587,14 @@ async function publishVault (item) {
         disputeMin: item.disputeMin || 10,
         disputeMax: item.disputeMax || 50
       })
-      const sent = await sendProgramTransaction(rpcUrl, auth.wallet, parkFrom
-        ? [parkRolloverIx({ admin: auth.wallet, source: parkFrom }), create]
-        : [create])
+      const destination = eventPda(auth.wallet, nonce)
+      // Each rollover costs about 27,000 compute units, so several need more than the default.
+      const withRollover = [
+        ...(sources.length > 1 ? [computeBudgetIx(400_000)] : []),
+        create,
+        ...sources.map(source => forwardRolloverIx({ admin: auth.wallet, source: source.address, destination }))
+      ]
+      const sent = await sendProgramTransaction(rpcUrl, auth.wallet, sources.length ? withRollover : [create])
       await waitForConfirmation(rpcUrl, sent.signature, sent.lastValidBlockHeight)
     }
     const address = eventPda(auth.wallet, nonce)
@@ -580,7 +602,7 @@ async function publishVault (item) {
     localStorage.removeItem(pendingVaultKey(item.id, auth.wallet))
     localStorage.removeItem(parkKey(item.id))
     notify(parkedThisVault
-      ? `On-chain vault opened and the ${eventTypeOf(item).short} rollover was parked into it.`
+      ? `On-chain vault opened and the ${eventTypeOf(item).short} rollover was moved into it.`
       : 'On-chain vault opened. Entries now pay the program, not the treasury.')
     await loadEvents()
   } catch (error) {

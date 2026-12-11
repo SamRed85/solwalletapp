@@ -8,6 +8,7 @@ import { notify, notifyError } from '@/stores/notify'
 // setTimeout cannot wait longer than about 24 days, and the app may sleep, so long waits are split.
 const MAX_WAIT_MS = 30 * 60 * 1000
 const RETRY_MS = 30 * 1000
+const ARMED_RECHECK_MS = 2 * 60 * 1000
 const MAX_FAILURES = 5
 // The chain clock can trail the browser clock by a few seconds.
 const CLOCK_MARGIN_MS = 5000
@@ -42,7 +43,9 @@ async function run () {
     })
     failures = 0
     if (result.revealed) notify(`Revealed ${result.revealed} coupon(s) now that entries have closed`)
-    schedule(result.nextDeadline ? result.nextDeadline * 1000 - Date.now() + CLOCK_MARGIN_MS : MAX_WAIT_MS)
+    const next = result.nextDeadline ? result.nextDeadline * 1000 - Date.now() + CLOCK_MARGIN_MS : MAX_WAIT_MS
+    // A reveal saved just now is published by the keeper. Look again soon, and sign here only if it did not land.
+    schedule(result.armed ? Math.min(next, ARMED_RECHECK_MS) : next)
   } catch (error) {
     if (/reject|declined|cancel/i.test(error.message)) {
       for (const address of error.due ?? []) declined.add(address)

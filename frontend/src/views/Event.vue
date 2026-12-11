@@ -24,8 +24,8 @@
               <p class="mb-3">Choose a color, then tap signs to group them. A row is kept only when every color lands between its min and max. You sign once and pay only for the rows it keeps.</p>
             </template>
             <p class="text-caption text-medium-emphasis mb-1">Pool</p>
-            <p v-if="event?.league" class="mb-3">This round is paid in RAD. You earn 1 RAD for every row on a SOL event.<span v-if="radBalance !== null"> You have {{ radBalance }} RAD.</span><span v-if="limits.canopy"> Each coupon also pays {{ storageSol }} SOL for the space it takes on chain.</span></p>
-            <p v-else class="mb-3">You pay the row price<span v-if="limits.canopy">, a small Solana network fee, and {{ storageSol }} SOL per coupon for the space it takes on chain</span><span v-else> only, plus a small Solana network fee</span>. The row earns 1 RAD toward the league event. A losing coupon keeps its stake in the pool. The house keeps {{ houseCut }}% and the league vault keeps {{ leagueCut }}% of ticket sales.</p>
+            <p v-if="event?.league" class="mb-3">This round is paid in RAD. You earn 1 RAD for every row on a SOL event.<span v-if="radBalance !== null"> You have {{ radBalance }} RAD.</span><span v-if="limits.canopy"> Each coupon also pays {{ storageSol }} for the space it takes on chain.</span></p>
+            <p v-else class="mb-3">You pay the row price<span v-if="limits.canopy">, a small Solana network fee, and {{ storageSol }} per coupon for the space it takes on chain</span><span v-else> only, plus a small Solana network fee</span>. The row earns 1 RAD toward the league event. A losing coupon keeps its stake in the pool. The house keeps {{ houseCut }}% and the league vault keeps {{ leagueCut }}% of ticket sales.</p>
             <p class="text-caption text-medium-emphasis mb-1">Prize rows</p>
             <p v-for="tier in allocationTiers" :key="tier.correct" class="mb-1">
               {{ tier.correct }} correct receives {{ tier.percent }}% of ticket sales<span v-if="tier.correct === event?.gameCount">, plus any jackpot</span>.
@@ -282,7 +282,7 @@ import { blankHold, shownLimit, stepHold } from '@/utils/colorMarks'
 import { COLOR_IDS, colorPaint, colorReduction } from '@/utils/reduce'
 import { eventStarted } from '@/services/gameCards'
 import { showStandingPayout } from '@/services/projection'
-import { explorerBlock, formatDate, formatSol, outcomes } from '@/utils/format'
+import { explorerBlock, formatDate, formatSol, outcomes, solText } from '@/utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -384,7 +384,7 @@ const removedPercent = computed(() => {
 const signedPieceCount = computed(() => pendingGroup.value?.pieces.filter(piece => piece.status === 'signed').length || 0)
 const tooMany = computed(() => !reductionState.value && combinationTotal.value > maxCombinations.value)
 const chainCapacity = ref(null)
-const storageSol = (CANOPY_STORAGE_LAMPORTS / 1e9).toFixed(8)
+const storageSol = solText(CANOPY_STORAGE_LAMPORTS)
 const limits = computed(() => {
   if (chainCapacity.value) return chainCapacity.value
   const current = event.value
@@ -502,8 +502,9 @@ function onLogin () {
   openLogin()
 }
 
+// The standing scores and the rows they would pay are public. A visitor sees them without signing in.
 async function loadProjection () {
-  if (!auth.wallet || !event.value?.games?.some(game => game.fixtureId)) {
+  if (!event.value?.games?.some(game => game.fixtureId)) {
     projection.value = null
     return
   }
@@ -685,7 +686,7 @@ async function pay () {
         onStep: s => { step.value = s }
       })
       notify(placed.armError
-        ? `Coupon entered. The automatic reveal was not saved (${placed.armError}). Arm it from My Coupons.`
+        ? `Coupon entered. The automatic reveal is not saved yet (${placed.armError}). This page keeps trying while it is open, and My Coupons can save it too.`
         : 'Coupon entered. Your picks are published automatically when entries close.')
     } else {
       await payAndEnter({

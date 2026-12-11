@@ -29,6 +29,19 @@ func TestAutoResolveAcceptsTwoMatchingFinishedReadings(t *testing.T) {
 	}
 }
 
+func TestAutoResolveDoesNotWaitForExtraTime(t *testing.T) {
+	games := []Game{{FixtureID: 5}}
+	// Full time was 1-1. Extra time is in play and the away side leads 1-2.
+	extra := fixtureState{Status: "ET", FullHome: intptr(1), FullAway: intptr(1), Home: intptr(1), Away: intptr(2)}
+	got := decideAutoResolve(games, map[int]fixtureState{5: extra}, map[int]fixtureState{5: extra})
+	if got.Results != "X" || got.Wait != "" || got.Block != "" {
+		t.Fatalf("extra time did not settle on the full-time score: %+v", got)
+	}
+	if settled, blocked := savedScoreState(games, map[int]fixtureState{5: extra}); !settled || blocked {
+		t.Fatalf("a match in extra time is settled %v blocked %v", settled, blocked)
+	}
+}
+
 func TestAutoResolveWaitsForALiveScore(t *testing.T) {
 	games := []Game{{FixtureID: 7}}
 	live := fixtureState{Status: "1H", Home: intptr(1), Away: intptr(0)}
@@ -67,17 +80,24 @@ func TestAutoResolveUsesSavedScoresUntilTheyAreFinal(t *testing.T) {
 	if allowScoreFetch(1, now, now.Add(time.Minute)) {
 		t.Fatal("a second feed call was allowed inside the gap")
 	}
-	if !allowScoreFetch(1, now, now.Add(resolveScoreGap)) {
+	if !allowScoreFetch(1, now, now.Add(resolveFastGap)) {
+		t.Fatal("an early look ten minutes later was skipped")
+	}
+	if allowScoreFetch(resolveFastFetches, now, now.Add(resolveFastGap)) {
+		t.Fatal("a late look was allowed after ten minutes; it waits thirty")
+	}
+	if !allowScoreFetch(resolveFastFetches, now, now.Add(resolveScoreGap)) {
 		t.Fatal("a later confirm of an unfinished score was skipped")
 	}
 	if allowScoreFetch(resolveScoreFetches, time.Time{}, now) {
 		t.Fatal("the feed was called again after the saved scores stayed unfinished")
 	}
-	if resolveScoreFetches != 10 || resolveScoreGap != 30*time.Minute {
-		t.Fatalf("retries = %d gap = %s", resolveScoreFetches, resolveScoreGap)
+	// The feed allows 100 calls a day. These numbers are the budget of one event.
+	if resolveScoreFetches != 12 || resolveFastFetches != 6 || resolveFastGap != 10*time.Minute || resolveScoreGap != 30*time.Minute {
+		t.Fatalf("retries = %d fast = %d gaps = %s, %s", resolveScoreFetches, resolveFastFetches, resolveFastGap, resolveScoreGap)
 	}
 	notice := scoreGiveUpMessage("game 1 is still in play")
-	if notice != "Auto resolve stopped after 10 tries, 30 minutes apart: game 1 is still in play. Set the results by hand." {
+	if notice != "Auto resolve stopped after 12 tries: game 1 is still in play. Set the results by hand." {
 		t.Fatal(notice)
 	}
 	final := map[int]fixtureState{7: finished("FT", 1, 0)}

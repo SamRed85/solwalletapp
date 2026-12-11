@@ -20,10 +20,14 @@ const (
 	proposalResolve            = 1
 	proposalCancel             = 2
 
-	// Auto resolve uses scores already saved by the timed refreshes. It calls the
-	// feed only when a saved score is missing or still in play: ten tries, thirty
-	// minutes apart, and then it stops and tells the admin.
-	resolveScoreFetches = 10
+	// Auto resolve uses scores already saved by the timed refreshes. It calls the feed only
+	// when a saved score is missing or still in play. A match that runs past the event's end
+	// time usually finishes within minutes, so the first tries are ten minutes apart and the
+	// later ones thirty: twelve tries over about four hours, and then it stops and tells the
+	// admin. Twelve calls an event keeps this inside the feed's 100 calls a day.
+	resolveScoreFetches = 12
+	resolveFastFetches  = 6
+	resolveFastGap      = 10 * time.Minute
 	resolveScoreGap     = 30 * time.Minute
 )
 
@@ -81,11 +85,12 @@ func sameReading(a, b fixtureState) bool {
 
 // terminalOutcome maps one finished reading. A live or suspended match waits.
 // Cancelled and postponed become C. Anything else that will not finish is a block.
+// A match in extra time or penalties is finished here: only the full-time score counts.
 func terminalOutcome(state fixtureState) (byte, string) {
 	switch state.Status {
 	case "CANC", "PST":
 		return 'C', ""
-	case "FT", "AET", "PEN":
+	case "FT", "ET", "BT", "P", "AET", "PEN":
 		outcome, _, _, final := projectFixture(state)
 		if !final || len(outcome) != 1 {
 			return 0, "wait"
@@ -261,6 +266,14 @@ func (a *App) resolveEvent(ctx context.Context, event *Event) error {
 		a.noteResolve(event.Chain.Address, message)
 		return nil
 	}
+	// Another signer is already approving different results. Approving these would wipe that
+	// approval and the two would replace each other forever, so the admin is told instead.
+	if proposal, ok := readProposal(account.Data, len(decision.Results)); ok && proposal.Kind == proposalResolve && proposal.Approvals != 0 && proposal.Results != decision.Results {
+		message := resultMismatchMessage(decision.Results, proposal.Results)
+		a.rememberScoreBlock(ctx, event, message)
+		a.noteResolve(event.Chain.Address, message)
+		return nil
+	}
 	a.clearScoreBlock(ctx, event)
 	if err = a.submitResolution(ctx, event, account.Data, decision.Results); err != nil {
 		return err
@@ -302,20 +315,31 @@ func savedScoreState(games []Game, saved map[int]fixtureState) (settled, blocked
 	return settled, blocked
 }
 
+func resultMismatchMessage(derived, approving string) string {
+	return fmt.Sprintf("The full-time scores give %s, but %s is being approved. The second signer on this server approves only %s. Approve %s, or cancel the event.", derived, approving, derived, derived)
+}
+
 func scoreGiveUpMessage(wait string) string {
-	gap := int(resolveScoreGap / time.Minute)
-	message := fmt.Sprintf("Auto resolve stopped after %d tries, %d minutes apart. Set the results by hand.", resolveScoreFetches, gap)
+	message := fmt.Sprintf("Auto resolve stopped after %d tries. Set the results by hand.", resolveScoreFetches)
 	if wait != "" {
-		message = fmt.Sprintf("Auto resolve stopped after %d tries, %d minutes apart: %s. Set the results by hand.", resolveScoreFetches, gap, wait)
+		message = fmt.Sprintf("Auto resolve stopped after %d tries: %s. Set the results by hand.", resolveScoreFetches, wait)
 	}
 	return message
+}
+
+// scoreGapAfter is the wait before the next feed call, given how many were already made.
+func scoreGapAfter(checks int) time.Duration {
+	if checks < resolveFastFetches {
+		return resolveFastGap
+	}
+	return resolveScoreGap
 }
 
 func allowScoreFetch(checks int, checkedAt, now time.Time) bool {
 	if checks >= resolveScoreFetches {
 		return false
 	}
-	return checkedAt.IsZero() || now.Sub(checkedAt) >= resolveScoreGap
+	return checkedAt.IsZero() || now.Sub(checkedAt) >= scoreGapAfter(checks)
 }
 
 func (a *App) markScoreCheck(ctx context.Context, event *Event, now time.Time) {

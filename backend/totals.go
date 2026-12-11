@@ -285,10 +285,11 @@ func (a *App) postTotals(ctx context.Context, event *Event, chain *chainEvent) e
 	if err != nil {
 		return err
 	}
-	members, err := a.resultMembers(ctx, event.Chain.Address)
+	signers, err := a.resultSigners(ctx, event.Chain.Address)
 	if err != nil {
 		return err
 	}
+	members := signers.Members
 	poster := base58Encode(a.keeper.Public().(ed25519.PublicKey))
 	held := map[string]ed25519.PrivateKey{}
 	for _, key := range []ed25519.PrivateKey{a.adminKey, a.cosignerKey} {
@@ -310,43 +311,52 @@ func (a *App) postTotals(ctx context.Context, event *Event, chain *chainEvent) e
 	for _, member := range members {
 		approved[member] = totalsApproved(signed, members, member, first, poster)
 	}
-	waiting, pending := totalsSignPlan(members, held, approved)
-	if waiting != "" {
-		log.Printf("totals: %s is waiting for %s to sign the counted totals", event.Chain.Address, waiting)
+	pending, locks := totalsSignPlan(members, held, approved, signers.Threshold)
+	if len(pending) == 0 {
+		// This server has signed. A wallet signer completes the list from the event page,
+		// and the keeper co-signs that transaction.
+		alertTotals(event.Chain.Address, "is signed by this server and waits for another result signer")
 		return nil
 	}
 	for i, address := range pending {
-		raw, err := a.signTotalsTx(ctx, held[address], event.Chain.Address, first, i == len(pending)-1)
+		last := i == len(pending)-1
+		raw, err := a.signTotalsTx(ctx, held[address], event.Chain.Address, first, last && locks)
 		if err != nil {
 			return err
 		}
 		if err = a.submit(ctx, raw); err != nil {
 			return err
 		}
-		if i == len(pending)-1 {
+		if last && locks {
 			log.Printf("totals locked on %s", event.Chain.Address)
 		} else {
-			log.Printf("totals proposed on %s by %s", event.Chain.Address, address)
+			log.Printf("totals signed on %s by %s", event.Chain.Address, address)
 		}
 	}
 	return nil
 }
 
-// totalsSignPlan decides who still has to sign. A wallet the server cannot sign for must
-// approve first. The last server signature locks the bond, so that transaction can include the poster.
-func totalsSignPlan(members []string, held map[string]ed25519.PrivateKey, approved map[string]bool) (waiting string, pending []string) {
+// totalsSignPlan lists the server keys that still have to sign the counted totals, in member
+// order, and says whether the last of them reaches the threshold. The server signs as soon as
+// it has counted and does not wait for a wallet signer, so the signers can sign in any order.
+// Only the signature that reaches the threshold locks the bond, and that transaction carries
+// the poster. When the server's keys do not reach it, a wallet signs last from the event page.
+func totalsSignPlan(members []string, held map[string]ed25519.PrivateKey, approved map[string]bool, threshold int) (pending []string, locks bool) {
+	done := 0
 	for _, member := range members {
-		if _, ok := held[member]; ok || approved[member] {
-			continue
+		if approved[member] {
+			done++
 		}
-		return member, nil
 	}
 	for _, member := range members {
+		if done+len(pending) >= threshold {
+			break
+		}
 		if _, ok := held[member]; ok && !approved[member] {
 			pending = append(pending, member)
 		}
 	}
-	return "", pending
+	return pending, len(pending) > 0 && done+len(pending) >= threshold
 }
 
 func totalsApproved(signed *chainTotals, members []string, who string, rows [14]uint64, poster string) bool {
@@ -354,14 +364,6 @@ func totalsApproved(signed *chainTotals, members []string, who string, rows [14]
 		return false
 	}
 	return signerApproved(signed.Approvals, members, who)
-}
-
-func (a *App) resultMembers(ctx context.Context, eventAddress string) ([]string, error) {
-	signers, err := a.resultSigners(ctx, eventAddress)
-	if err != nil {
-		return nil, err
-	}
-	return signers.Members, nil
 }
 
 func (a *App) resultSigners(ctx context.Context, eventAddress string) (*chainSigners, error) {

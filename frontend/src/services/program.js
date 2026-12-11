@@ -473,6 +473,38 @@ export function decodeSchedule (data) {
   return { entries }
 }
 
+// The admin's parking account holds a rollover until the next event of its type is created.
+// It holds one event type at a time: the kind sits in the top byte of the amount.
+export function decodeParked (data) {
+  if (!data || data.length < 16) return { amount: 0n, kind: 0 }
+  const raw = view(data).getBigUint64(8, true)
+  return { amount: raw & ((1n << 56n) - 1n), kind: Number(raw >> 56n) }
+}
+
+export async function fetchParked (rpcUrl, admin) {
+  return decodeParked(await getAccount(rpcUrl, escrowPda(admin)))
+}
+
+// True when a rollover of this kind cannot be parked, because the parking account already
+// holds another event type's rollover. The program refuses that park.
+export function parkingTaken (parked, kind) {
+  return !!parked && parked.amount > 0n && parked.kind !== kind
+}
+
+// Settled or cancelled events of this admin whose rollover has not moved yet, oldest first.
+// With a kind, only that event type. League events park into the league vault and are left out.
+export async function fetchWaitingRollovers (rpcUrl, admin, kind = null) {
+  const accounts = await getProgramAccounts(rpcUrl, PROGRAM_ID, [
+    { dataSize: EVENT_ACCOUNT_SIZE },
+    { memcmp: { offset: 8, bytes: admin } }
+  ])
+  return accounts
+    .map(({ pubkey, data }) => ({ address: pubkey, ...decodeEvent(data) }))
+    .filter(event => ['resolved', 'cancelled'].includes(event.status) && event.rolloverOut > 0n && !event.rolloverForwarded && !event.league)
+    .filter(event => kind == null || event.kind === kind)
+    .sort((a, b) => a.deadline - b.deadline)
+}
+
 export async function fetchRad (rpcUrl, owner) {
   const data = await getAccount(rpcUrl, radPda(owner))
   if (!data || data.length < 8 + 32 + 16) return { balance: 0n, lifetime: 0n }

@@ -9,7 +9,7 @@
       </v-chip>
       <v-chip v-if="paused" size="small" variant="flat" color="warning">entries paused</v-chip>
       <v-spacer />
-      <v-btn icon="mdi-refresh" size="small" variant="text" :loading="loading" title="Reload from chain" @click="load" />
+      <v-btn icon="mdi-refresh" size="small" variant="text" :loading="loading" title="Reload from chain" @click="load()" />
     </v-card-title>
     <v-card-subtitle v-if="!brief" class="text-wrap">
       <a :href="explorerAddress(address)" target="_blank" rel="noopener">{{ shortAddress(address) }}</a>
@@ -77,9 +77,9 @@
           <template v-else-if="canSignTotals">Sign that list from this wallet. The server then locks it, and any wallet can challenge during the 6-hour window.</template>
           <template v-else-if="signedWaiting && otherMissing">You signed these totals in the browser, before the other signer. The bond stays where it is until that signer locks the list.</template>
           <template v-else-if="signedWaiting">You signed these totals. The server locks them next. Any wallet can then challenge during the 6-hour window.</template>
-          <template v-else-if="cosignerWallet">This wallet is the result cosigner. It does not sign totals in the browser. The other result signer signs first, and this server locks the bond.</template>
+          <template v-else-if="cosignerWallet">This wallet is the result cosigner. The server signs the totals with this key, before or after the other result signer.</template>
           <template v-else-if="fallbackOpen">The 24-hour wait has passed. Count the coupons on chain to open claims.</template>
-          <template v-else>A result signer signs the list from their wallet. Any wallet can challenge once it is locked.</template>
+          <template v-else>The result signers sign this list, in either order. Any wallet can challenge once it is locked.</template>
         </p>
         <p v-if="signedNames.length" class="mb-2">Signed by {{ signedNames.join(', ') }}.</p>
         <p v-if="previewError" class="text-caption">{{ previewError }}</p>
@@ -186,12 +186,15 @@
     <v-card-actions v-if="chain" class="flex-wrap ga-2">
       <v-btn v-if="canCount" color="primary" variant="flat" :loading="busy === 'tally'" @click="tally">Count coupons and settle</v-btn>
       <v-btn v-if="canExpire" color="warning" variant="flat" :loading="busy === 'expire'" @click="expire">Refund the whole event (timeout)</v-btn>
-      <v-btn v-if="canPassRollover" color="primary" variant="tonal" :loading="busy === 'rollover'" @click="passRollover">
+      <v-btn v-if="canPassRollover && !parkBlocked" color="primary" variant="tonal" :loading="busy === 'rollover'" @click="passRollover">
         {{ rolloverLabel }}
       </v-btn>
-      <v-btn v-if="canPassRollover && rolloverType && !destination" variant="text" @click="parkAndCreate">
-        Park and create the next {{ rolloverType.short }} event
+      <v-btn v-if="canPassRollover && rolloverType && !destination" :color="parkBlocked ? 'primary' : undefined" :variant="parkBlocked ? 'tonal' : 'text'" @click="parkAndCreate">
+        Create the next {{ rolloverType.short }} event with this rollover
       </v-btn>
+      <p v-if="canPassRollover && parkBlocked" class="text-caption text-medium-emphasis w-100 mb-0">
+        This rollover cannot be parked. The parking account already holds {{ sol(parked.amount) }} for the next {{ parkedType }} event, and it holds one event type at a time. Create the next {{ rolloverType?.short || 'event' }} event instead: every {{ rolloverType?.short || '' }} rollover that is waiting goes straight into it.
+      </p>
       <template v-if="isAdmin">
         <v-btn v-if="canWithdrawHouse" color="success" variant="tonal" :loading="busy === 'house'" @click="withdrawHouse">Withdraw house share {{ sol(chain.house) }}</v-btn>
         <v-btn variant="text" :loading="busy === 'pause'" @click="togglePause">{{ paused ? 'Resume entries' : 'Pause entries' }}</v-btn>
@@ -212,7 +215,7 @@ import { eventApi } from '@/services/api'
 import { scoreNextSlip } from '@/services/entry'
 import {
   CHALLENGE_SLOTS, POSTER_BOND, RESULT_COSIGNER, TALLY_BATCH, approveCancelIx, approveResolutionIx, challengeIx, computeBudgetIx, decodeTotals, disputeBond, eventCoupons, eventPda,
-  compileMessage, expireEventIx, fetchEvent, fetchGatePaused, fetchKinds, fetchSchedule, fetchSigners, finalizeTotalsIx, forwardRolloverIx, openCountIx, parkRolloverIx, serializeUnsigned, signTotalsIx, signTotalsLockIx,
+  compileMessage, expireEventIx, fetchEvent, fetchGatePaused, fetchParked, fetchKinds, fetchSchedule, fetchSigners, finalizeTotalsIx, forwardRolloverIx, openCountIx, parkRolloverIx, parkingTaken, serializeUnsigned, signTotalsIx, signTotalsLockIx,
   sendProgramTransaction, setPauseIx, slipsPda, tallyIx, totalsPda, totalsSignatureLocks, withdrawHouseIx
 } from '@/services/program'
 import { getAccount, getSlot, latestBlockhash, signTransaction, toBase64, waitForConfirmation } from '@/services/solana'
@@ -234,6 +237,7 @@ const signers = ref(null)
 const paused = ref(false)
 const router = useRouter()
 const destination = ref(null)
+const parked = ref(null)
 const rolloverType = computed(() => chain.value && !chain.value.league ? typeFromKind(chain.value.kind) : null)
 const rolloverLabel = computed(() => {
   if (chain.value?.league) return 'Park the jackpot for the next league event'
@@ -273,6 +277,10 @@ const standingText = computed(() => {
 })
 const standingReady = computed(() => standingText.value.length === chain.value?.gameCount)
 const canExpire = computed(() => chain.value.status === 'open' && now.value >= chain.value.resolveTimeout)
+// No next event of this type exists, so the only move is to park, and the parking account is
+// taken by another event type. The program refuses that park (EscrowHoldsOtherKind).
+const parkBlocked = computed(() => !!chain.value && !chain.value.league && !destination.value && parkingTaken(parked.value, chain.value.kind))
+const parkedType = computed(() => typeFromKind(parked.value?.kind)?.short || 'other')
 const canPassRollover = computed(() => ['resolved', 'cancelled'].includes(chain.value.status) && chain.value.rolloverOut > 0n && !chain.value.rolloverForwarded)
 const cosignerMissing = computed(() => signers.value?.members.includes(RESULT_COSIGNER) && !approvedBy.value.includes(RESULT_COSIGNER))
 const canWithdrawHouse = computed(() => settled.value && chain.value.house > 0n && !chain.value.houseWithdrawn)
@@ -400,10 +408,20 @@ function alreadyApproved (kind) {
 }
 
 let syncedFor = ''
+let inFlight = 0
+let loadTurn = 0
+let refresher = 0
 
-async function load () {
-  loading.value = true
-  error.value = ''
+// A quiet load is the timed refresh. It shows no spinner, keeps what is on screen until the
+// new state has arrived, and says nothing when one read fails.
+async function load ({ quiet = false } = {}) {
+  if (quiet && inFlight) return
+  const turn = ++loadTurn
+  inFlight += 1
+  if (!quiet) {
+    loading.value = true
+    error.value = ''
+  }
   try {
     await loadConfig()
     now.value = Math.floor(Date.now() / 1000)
@@ -411,18 +429,35 @@ async function load () {
       fetchEvent(rpcUrl(), address.value), fetchSigners(rpcUrl(), address.value),
       fetchGatePaused(rpcUrl(), admin.value), fetchSchedule(rpcUrl(), admin.value), fetchKinds(rpcUrl(), admin.value)
     ])
-    chain.value = state
-    totals.value = null
-    slot.value = null
-    preview.value = null
-    previewError.value = ''
+    // Only a settled event with a rollover still to move needs to know what is parked.
+    const waitingRollover = ['resolved', 'cancelled'].includes(state.status) && state.rolloverOut > 0n && !state.rolloverForwarded
+    const nextParked = waitingRollover ? await fetchParked(rpcUrl(), admin.value).catch(() => null) : null
+    let nextTotals = null
+    let nextSlot = null
+    let nextPreview = null
+    let nextPreviewError = ''
     if (state.status === 'window' || state.status === 'recount' || state.settlementPath === 2 || (state.status === 'tallying' && state.settlementPath === 1)) {
       const raw = await getAccount(rpcUrl(), totalsPda(address.value))
-      totals.value = raw ? decodeTotals(raw) : null
+      nextTotals = raw ? decodeTotals(raw) : null
     }
-    if (state.status === 'window') slot.value = await getSlot(rpcUrl()).catch(() => null)
+    if (state.status === 'window') nextSlot = await getSlot(rpcUrl()).catch(() => null)
+    if (auth.wallet && state.status === 'tallying' && state.settlementPath === 1 && !state.countStarted && signerList?.members.includes(auth.wallet)) {
+      try {
+        nextPreview = await eventApi.totals(props.event.id)
+      } catch (err) {
+        nextPreviewError = err.message
+      }
+    }
+    // A load started after this one shows its own, newer state.
+    if (turn !== loadTurn) return
+    chain.value = state
+    totals.value = nextTotals
+    slot.value = nextSlot
+    preview.value = nextPreview
+    previewError.value = nextPreviewError
     signers.value = signerList
     paused.value = gate
+    parked.value = nextParked
     const future = schedule.entries
       .map((entry, index) => ({ ...entry, kind: kinds[index] ?? 0 }))
       .filter(entry => entry.deadline > now.value && entry.event !== address.value && entry.kind === state.kind)
@@ -431,23 +466,34 @@ async function load () {
     if (draft.value.length !== state.gameCount) {
       draft.value = state.proposalKind === 'resolve' ? [...state.proposalResults] : Array(state.gameCount).fill(null)
     }
-    if (auth.wallet) await loadStanding()
-    if (auth.wallet && state.status === 'tallying' && state.settlementPath === 1 && !state.countStarted && signerList?.members.includes(auth.wallet)) {
-      try {
-        preview.value = await eventApi.totals(props.event.id)
-      } catch (err) {
-        previewError.value = err.message
-      }
-    }
+    // The standing scores only matter while results can still be approved.
+    if (auth.wallet && (!quiet || state.status === 'open')) await loadStanding()
     if (auth.wallet && state.status !== (props.event.chain?.status || 'open') && syncedFor !== `${props.event.id}:${state.status}`) {
       syncedFor = `${props.event.id}:${state.status}`
       eventApi.syncChain(props.event.id).then(() => emit('changed')).catch(() => {})
     }
   } catch (err) {
-    error.value = `Could not read the vault: ${err.message}`
+    if (!quiet) error.value = `Could not read the vault: ${err.message}`
   } finally {
-    loading.value = false
+    inFlight -= 1
+    if (!quiet) loading.value = false
   }
+}
+
+// While a signature, the totals or the challenge window is pending, another signer or the
+// server changes the vault without this page doing anything. The panel reads the chain again
+// on a timer so it never keeps showing a step that is already done.
+const REFRESH_MS = 30000
+const awaitingChange = computed(() => {
+  const state = chain.value
+  if (!state) return false
+  if (['tallying', 'window', 'recount'].includes(state.status)) return true
+  return state.status === 'open' && (state.proposalKind !== 'none' || now.value >= resultsFrom.value)
+})
+
+function refreshQuietly () {
+  if (busy.value || document.visibilityState !== 'visible' || !awaitingChange.value) return
+  load({ quiet: true })
 }
 
 async function send (instructions) {
@@ -575,12 +621,18 @@ const withdrawHouse = () => run('house', () => send([withdrawHouseIx({ admin: au
 
 const togglePause = () => run('pause', () => send([setPauseIx({ admin: auth.wallet, paused: !paused.value })]), paused.value ? 'Entries resumed' : 'Entries paused')
 
-watch(() => [props.event.id, auth.wallet], load)
+watch(() => [props.event.id, auth.wallet], () => load())
 onMounted(() => {
   load()
   clock = setInterval(() => { now.value = Math.floor(Date.now() / 1000) }, 30000)
+  refresher = setInterval(refreshQuietly, REFRESH_MS)
+  document.addEventListener('visibilitychange', refreshQuietly)
 })
-onUnmounted(() => clearInterval(clock))
+onUnmounted(() => {
+  clearInterval(clock)
+  clearInterval(refresher)
+  document.removeEventListener('visibilitychange', refreshQuietly)
+})
 </script>
 
 <style scoped>

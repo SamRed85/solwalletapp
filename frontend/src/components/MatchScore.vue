@@ -23,7 +23,7 @@ const props = defineProps({
 const linked = computed(() => !!props.game?.linked)
 const playing = computed(() => props.game?.homeGoals != null && props.game?.awayGoals != null)
 const done = computed(() => ['HT', 'FT', 'AET', 'PEN'].includes(props.game?.status))
-const finished = computed(() => props.finished || props.game?.final || ['FT', 'AET', 'PEN'].includes(props.game?.status))
+const finished = computed(() => props.finished || props.game?.final || ['FT', 'ET', 'BT', 'P', 'AET', 'PEN'].includes(props.game?.status))
 const clock = computed(() => matchClock(props.game))
 const when = computed(() => kickoffLabel(props.kickoff))
 const home = computed(() => playing.value ? props.game.homeGoals : 0)

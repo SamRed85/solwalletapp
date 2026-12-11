@@ -84,6 +84,11 @@ type footballFeed struct {
 	days       map[string]cachedDay
 	lastCall   time.Time
 	pauseUntil time.Time
+	// minuteLimit is the per-minute request limit the feed reports. The free plan
+	// allows 10, so a fixed 2 second gap ran out of requests around the 11th call.
+	minuteLimit int
+	// minuteWait holds every call until the per-minute window has reset.
+	minuteWait time.Time
 	refreshed  map[string]bool
 	forced     map[string]time.Time
 	counts     map[string]cachedCounts
@@ -141,8 +146,9 @@ func dueScoreMarks(start, now time.Time, done map[string]bool, eventID string) [
 	return marks
 }
 
-// projectFixture maps a fixture to 1, X or 2. Penalties and extra time do not
-// change a draw after regular time. A match that has not started counts as X.
+// projectFixture maps a fixture to 1, X or 2 from the full-time score only. Extra time and
+// penalties never change it, so the result is final as soon as regular time ends, while
+// extra time is still being played. A match that has not started counts as X.
 func projectFixture(state fixtureState) (outcome string, home, away *int, final bool) {
 	switch state.Status {
 	case "NS", "TBD", "PST":
@@ -166,7 +172,9 @@ func projectFixture(state fixtureState) (outcome string, home, away *int, final 
 		if state.FullHome == nil || state.FullAway == nil {
 			return "", nil, nil, false
 		}
-		return scoreOutcome(*state.FullHome, *state.FullAway), state.FullHome, state.FullAway, state.Status == "AET" || state.Status == "PEN"
+		// The feed fills the full-time score when regular time ends. Goals in extra time go to
+		// its own field, so this score does not move again.
+		return scoreOutcome(*state.FullHome, *state.FullAway), state.FullHome, state.FullAway, true
 	default:
 		return "", nil, nil, false
 	}
@@ -910,6 +918,11 @@ func (a *App) handleProjection(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// A visitor reads this without signing in. A draft stays hidden, as on the event page.
+	if !a.canSeeEvent(r, e) {
+		writeError(w, http.StatusNotFound, "event not found")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	sales, rollover := a.projectionPool(ctx, e)
@@ -935,12 +948,26 @@ func (a *App) handleProjection(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, view)
 }
 
+// poolCacheFor is how long one read of a vault's sales serves the projection.
+const poolCacheFor = 15 * time.Second
+
+type cachedPool struct {
+	at              time.Time
+	sales, rollover uint64
+}
+
 func (a *App) projectionPool(ctx context.Context, e *Event) (sales, rollover uint64) {
 	rollover = e.RolloverInLamports
 	if e.Chain != nil && e.Chain.Address != "" && a.fetchAccount != nil {
+		if cached, ok := a.pools.Load(e.Chain.Address); ok {
+			if pool := cached.(cachedPool); time.Since(pool.at) < poolCacheFor {
+				return pool.sales, pool.rollover
+			}
+		}
 		account, err := a.fetchAccount(ctx, e.Chain.Address)
 		if err == nil {
 			if decoded, err := decodeChainEvent(account, a.cfg.ProgramID); err == nil {
+				a.pools.Store(e.Chain.Address, cachedPool{at: time.Now(), sales: decoded.Sales, rollover: decoded.RolloverIn})
 				return decoded.Sales, decoded.RolloverIn
 			}
 		}
@@ -1091,8 +1118,19 @@ func (f *footballFeed) get(ctx context.Context, path string) (json.RawMessage, i
 		f.mu.Unlock()
 		return nil, 0, errors.New("football feed quota is spent for today")
 	}
-	if !f.lastCall.IsZero() && time.Since(f.lastCall) < 2*time.Second {
-		wait := 2*time.Second - time.Since(f.lastCall)
+	for {
+		gap := 2 * time.Second
+		if f.minuteLimit > 0 {
+			gap = max(gap, time.Minute/time.Duration(f.minuteLimit)+250*time.Millisecond)
+		}
+		next := f.minuteWait
+		if !f.lastCall.IsZero() && f.lastCall.Add(gap).After(next) {
+			next = f.lastCall.Add(gap)
+		}
+		wait := time.Until(next)
+		if wait <= 0 {
+			break
+		}
 		f.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -1114,13 +1152,24 @@ func (f *footballFeed) get(ctx context.Context, path string) (json.RawMessage, i
 		return nil, 0, errors.New("football feed unreachable")
 	}
 	defer resp.Body.Close()
-	if remaining := resp.Header.Get("x-ratelimit-requests-remaining"); remaining == "0" {
-		f.mu.Lock()
+	dailySpent := resp.Header.Get("x-ratelimit-requests-remaining") == "0"
+	f.mu.Lock()
+	if dailySpent {
 		f.pauseUntil = time.Now().UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
-		f.mu.Unlock()
 	}
+	if limit, err := strconv.Atoi(resp.Header.Get("X-RateLimit-Limit")); err == nil && limit > 0 {
+		f.minuteLimit = limit
+	}
+	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
+		f.minuteWait = time.Now().Add(time.Minute)
+	}
+	f.mu.Unlock()
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, 0, errors.New("football feed quota reached")
+		if dailySpent {
+			return nil, 0, errors.New("football feed quota reached")
+		}
+		f.holdMinute()
+		return nil, 0, errFeedMinuteLimit
 	}
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
@@ -1137,9 +1186,25 @@ func (f *footballFeed) get(ctx context.Context, path string) (json.RawMessage, i
 		return nil, resp.StatusCode, err
 	}
 	if reason := footballError(envelope.Errors); reason != "" {
+		// The feed answers a per-minute overrun with status 200 and a rateLimit error.
+		lower := strings.ToLower(reason)
+		if strings.Contains(lower, "per minute") || strings.Contains(lower, "too many requests") {
+			f.holdMinute()
+			return nil, resp.StatusCode, errFeedMinuteLimit
+		}
 		return nil, resp.StatusCode, errors.New(reason)
 	}
 	return envelope.Response, resp.StatusCode, nil
+}
+
+// errFeedMinuteLimit means the per-minute limit was hit. The daily quota is not
+// spent, so the same call can be repeated once the minute has passed.
+var errFeedMinuteLimit = errors.New("football feed is busy for a minute")
+
+func (f *footballFeed) holdMinute() {
+	f.mu.Lock()
+	f.minuteWait = time.Now().Add(61 * time.Second)
+	f.mu.Unlock()
 }
 
 type apiFixture struct {

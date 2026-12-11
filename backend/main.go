@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -40,6 +41,9 @@ type App struct {
 	cosignerKey        ed25519.PrivateKey
 	cosignerKeyAddress string
 	resolveNotes       map[string]string
+	// pools holds each vault's sales for a few seconds, so the public projection does not
+	// read the chain once per visitor.
+	pools sync.Map
 
 	verifyPayment         func(ctx context.Context, signature, payer, treasury string, lamports uint64, memo string) error
 	verifyRecoveryPayment func(ctx context.Context, signature, payer, treasury string, lamports uint64, memo string) error
@@ -157,7 +161,7 @@ func (a *App) routes() *http.ServeMux {
 	mux.HandleFunc("PUT /api/events/{id}/games", a.requireAdmin(a.handleSetGames))
 	mux.HandleFunc("PUT /api/events/{id}/chain", a.requireAdmin(a.handleSetChain))
 	mux.HandleFunc("POST /api/events/{id}/results", a.requireAdmin(a.handleSetResults))
-	mux.HandleFunc("GET /api/events/{id}/projection", a.requireAuth(a.handleProjection))
+	mux.HandleFunc("GET /api/events/{id}/projection", a.withSession(a.handleProjection))
 	mux.HandleFunc("GET /api/events/{id}/totals", a.requireAuth(a.handleTotalsPreview))
 	mux.HandleFunc("POST /api/events/{id}/totals/lock", a.requireAuth(a.limitRequests("totals-lock", 10, time.Minute, walletRateKey, a.handleLockTotals)))
 	mux.HandleFunc("POST /api/events/{id}/projection/refresh", a.requireAdmin(a.handleRefreshScores))

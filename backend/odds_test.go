@@ -92,7 +92,7 @@ func TestOddsRefreshAndHiddenShare(t *testing.T) {
 	app.cfg.OddsBookmakerID = 8
 	app.odds = app.db.Collection("fixtureOdds")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.URL.RawQuery, "fixture=42") || !strings.Contains(r.URL.RawQuery, "bookmaker=8") || !strings.Contains(r.URL.RawQuery, "bet=1") {
+		if !strings.Contains(r.URL.RawQuery, "fixture=42") || strings.Contains(r.URL.RawQuery, "bookmaker=") || !strings.Contains(r.URL.RawQuery, "bet=1") {
 			t.Errorf("odds query %s", r.URL.RawQuery)
 		}
 		if r.Header.Get("x-apisports-key") == "" {
@@ -179,5 +179,30 @@ func TestOddsRefreshAndHiddenShare(t *testing.T) {
 	}
 	if event.PickShare.Games[0] != (SharePercents{One: 50, Draw: 50}) || event.PickShare.Games[1] != (SharePercents{Two: 100}) {
 		t.Fatalf("shares %+v", event.PickShare.Games)
+	}
+}
+
+func TestParseMatchWinnerFallsBack(t *testing.T) {
+	line := func(id int, name string, values ...string) map[string]any {
+		vals := []any{}
+		for i := 0; i+1 < len(values); i += 2 {
+			vals = append(vals, map[string]string{"value": values[i], "odd": values[i+1]})
+		}
+		return map[string]any{"id": id, "name": name, "bets": []any{map[string]any{"id": 1, "name": "Match Winner", "values": vals}}}
+	}
+	body, err := json.Marshal([]any{map[string]any{"bookmakers": []any{
+		line(99, "Small Book", "Home", "2.00", "Draw", "3.00", "Away", "4.00"),
+		line(8, "Bet365", "Home", "1.90"),
+		line(6, "Bwin", "Home", "1.95", "Draw", "3.30", "Away", "4.10"),
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := parseMatchWinner(body, 8)
+	if err != nil || got.Bookmaker != "Bwin" {
+		t.Fatalf("incomplete Bet365 line should fall back to Bwin, got %+v %v", got, err)
+	}
+	if got, err = parseMatchWinner(body, 99); err != nil || got.Bookmaker != "Small Book" {
+		t.Fatalf("preferred bookmaker comes first, got %+v %v", got, err)
 	}
 }

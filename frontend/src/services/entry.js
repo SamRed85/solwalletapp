@@ -356,13 +356,32 @@ async function settleSlip ({ config, wallet, event, eventAddress, capacity, coup
   try {
     if (!numbered) throw new Error('the coupon number could not be read yet')
     const { deadline, revealDeadline } = vaultSchedule(event)
-    await armCouponReveal({ wallet, coupon, deadline, revealDeadline })
+    await armWithRetry({ wallet, coupon, deadline, revealDeadline })
   } catch (error) {
+    // Not final: the background check arms it again on its next pass, with no signature.
     coupon.armError = error.message
     rememberCoupon(wallet, coupon)
   }
   window.dispatchEvent(new Event(COUPON_PLACED))
   return coupon
+}
+
+const ARM_TRIES = 4
+
+// The server arms a reveal only for a coupon its own archive has. Its Solana node can be a
+// few seconds behind the one that confirmed the coupon, so the coupon is sent to the archive
+// and the save is tried again before the page reports it as not saved.
+async function armWithRetry ({ wallet, coupon, deadline, revealDeadline }) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await armCouponReveal({ wallet, coupon, deadline, revealDeadline })
+      return
+    } catch (error) {
+      if (attempt >= ARM_TRIES || !/archive|could not be read|rate limit|network|timeout/i.test(error.message)) throw error
+      await sleep(2000 * attempt)
+      if (coupon.signature) await slipApi.ingest(coupon.signature).catch(() => {})
+    }
+  }
 }
 
 // On an event with a canopy the program numbers the coupon when the transaction lands.
@@ -539,6 +558,20 @@ export async function armCouponReveal ({ wallet, coupon, deadline, revealDeadlin
   rememberArmed(wallet, coupon.address)
 }
 
+// True when this call saved the time-locked picks of a coupon that was not armed before.
+// A coupon that is already armed, or that cannot be armed from this browser, returns false.
+async function armQuietly (wallet, coupon, state) {
+  if (loadArmed(wallet).includes(coupon.address) || !coupon.system?.length || coupon.revealNonce == null) return false
+  try {
+    if (coupon.signature) await slipApi.ingest(coupon.signature).catch(() => {})
+    await armCouponReveal({ wallet, coupon, deadline: state.deadline, revealDeadline: state.revealDeadline })
+  } catch {
+    return false
+  }
+  if (coupon.armError) patchCoupon(wallet, coupon, { armError: '' })
+  return true
+}
+
 export const COUPON_PLACED = 'sol:coupon-placed'
 export const COUPONS_REVEALED = 'sol:coupons-revealed'
 const REVEALS_PER_TRANSACTION = 6
@@ -556,11 +589,21 @@ export async function autoRevealCoupons ({ config, wallet, events, skip = new Se
   const open = unrevealed.filter(coupon => states.get(coupon.event).status === 'open')
   const due = open.filter(coupon => states.get(coupon.event).deadline + lagSeconds <= now && now < states.get(coupon.event).revealDeadline)
   const upcoming = open.map(coupon => states.get(coupon.event).deadline + lagSeconds).filter(deadline => deadline > now)
-  const result = { revealed: 0, due: due.map(coupon => coupon.address), nextDeadline: upcoming.length ? Math.min(...upcoming) : null }
+  const result = { revealed: 0, armed: 0, due: due.map(coupon => coupon.address), nextDeadline: upcoming.length ? Math.min(...upcoming) : null }
   if (await syncPublishedSlips(wallet)) window.dispatchEvent(new Event(COUPONS_REVEALED))
+  const slipStates = new Map()
   for (const coupon of loadChainCoupons(wallet).filter(item => item.slip && slipNumbered(item) && !item.revealed && !skip.has(item.address))) {
-    const state = await fetchEvent(rpcUrl, eventPda(coupon.admin, coupon.nonce))
-    if (state.status === 'open' && state.deadline + lagSeconds <= now && now < state.revealDeadline) {
+    const address = eventPda(coupon.admin, coupon.nonce)
+    if (!slipStates.has(address)) slipStates.set(address, await fetchEvent(rpcUrl, address))
+    const state = slipStates.get(address)
+    if (state.status !== 'open' || now >= state.revealDeadline) continue
+    // A coupon whose time-locked picks never reached the server is saved now. This needs no
+    // signature and also works after entries close: the keeper then publishes it at once.
+    if (await armQuietly(wallet, coupon, state)) {
+      result.armed += 1
+      continue
+    }
+    if (state.deadline + lagSeconds <= now) {
       await revealOnChain({ config, wallet, coupon })
       result.revealed += 1
     }

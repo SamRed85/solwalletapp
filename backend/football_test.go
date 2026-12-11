@@ -23,6 +23,16 @@ func TestProjectFixtureUsesRegularTime(t *testing.T) {
 	if draw != "X" {
 		t.Fatalf("penalties changed the result to %s", draw)
 	}
+	// Extra time is being played. The full-time score is 1-1 and the away side has scored since.
+	for _, status := range []string{"BT", "ET", "P", "AET", "PEN"} {
+		outcome, home, away, final := projectFixture(fixtureState{Status: status, FullHome: intptr(1), FullAway: intptr(1), Home: intptr(1), Away: intptr(2)})
+		if outcome != "X" || !final || *home != 1 || *away != 1 {
+			t.Fatalf("%s gave %s %d-%d final %v, want the full-time 1-1 as a final X", status, outcome, *home, *away, final)
+		}
+	}
+	if outcome, _, _, final := projectFixture(fixtureState{Status: "ET", Home: intptr(1), Away: intptr(2)}); outcome != "" || final {
+		t.Fatalf("extra time with no full-time score gave %q final %v", outcome, final)
+	}
 	if outcome, _, _, final := projectFixture(fixtureState{Status: "NS"}); outcome != "X" || final {
 		t.Fatalf("a match that has not started projected %s final %v", outcome, final)
 	}
